@@ -22,7 +22,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       ANDROID_NDK_VERSION: '30.0.16248370'
       CMAKE_VERSION: '3.31.6'
@@ -95,7 +95,24 @@ jobs:
           p.write_text(t.replace(old, new))
           print("pinned versionCode=35198")
           PY
-          # Version name: keep upstream tag-derived name; do not fake kernel full string.
+          # Version name aligned to the kernel line (v3.0.1); tag-derived v3.0.0 read as stale.
+          # Native release flags: -Oz (size) -> -O3 (speed); JNI lib is a thin shim, low risk.
+          python3 - <<'PY2'
+          import pathlib
+          p2 = pathlib.Path("manager/build.gradle.kts")
+          t2 = p2.read_text()
+          o2 = 'fun getVersionName(): String {\n            return getGitDescribe()\n        }'
+          n2 = 'fun getVersionName(): String {\n            return "v3.0.1"\n        }'
+          assert o2 in t2, "getVersionName block not found"
+          p2.write_text(t2.replace(o2, n2))
+          p3 = pathlib.Path("manager/app/build.gradle.kts")
+          t3 = p3.read_text()
+          o3 = 'val configFlags = listOf("-Oz", "-DNDEBUG").joinToString(" ")'
+          n3 = 'val configFlags = listOf("-O3", "-DNDEBUG").joinToString(" ")'
+          assert o3 in t3, "-Oz configFlags not found"
+          p3.write_text(t3.replace(o3, n3))
+          print("pinned versionName=v3.0.1, native -O3")
+          PY2
           grep -n "getVersionCode" -A2 manager/build.gradle.kts | head -8
           grep -n "KERNEL_SU_UAPI_VERSION" manager/app/src/main/cpp/uapi/supercall.h | head -2
           grep -n "KERNEL_SU_UAPI_VERSION" uapi/supercall.h kernel/include/uapi/supercall.h 2>/dev/null | head -4 || true
@@ -104,7 +121,7 @@ jobs:
         run: |
           set -eux
           source .github/scripts/setup-rust-build.sh aarch64-linux-android 26
-          cargo build --target aarch64-linux-android --release --manifest-path ./userspace/ksud/Cargo.toml
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=3 cargo build --target aarch64-linux-android --release --manifest-path ./userspace/ksud/Cargo.toml
           ls -lh target/aarch64-linux-android/release/ksud
           # quick sanity: ELF aarch64
           file target/aarch64-linux-android/release/ksud || true
