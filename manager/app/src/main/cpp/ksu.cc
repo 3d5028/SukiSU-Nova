@@ -20,19 +20,6 @@
 
 static int fd = -1;
 
-// Fork-only: this kernel (builtin c776d8ab) installs the driver fd only
-// on explicit reboot-magic request, unlike kernels that pre-install it on
-// exec. Without this the JNI layer never finds [ksu_driver], every ioctl
-// fails, and the home card falls back to preview mode ("Not installed")
-// even though the kernel already authorizes this UID as dynamic manager
-// (verified: GET_INFO flags 0x22 for uid 10441). Mirror ksud's
-// init_driver_fd(): scan first, then request via SYS_reboot magic.
-static inline int request_driver_fd() {
-    int out_fd = -1;
-    syscall(SYS_reboot, KSU_INSTALL_MAGIC1, KSU_INSTALL_MAGIC2, 0, &out_fd);
-    return out_fd;
-}
-
 static inline int scan_driver_fd() {
     const char *kName = "[ksu_driver]";
     DIR *dir = opendir("/proc/self/fd");
@@ -81,14 +68,10 @@ static int ksuctl(unsigned long op, Args &&... args) {
 
     if (fd < 0) {
         fd = scan_driver_fd();
-        if (fd < 0) {
-            fd = request_driver_fd();
-        }
     }
 
     static_assert(sizeof...(Args) <= 1, "ioctl expects at most one extra argument");
 
-    if (fd < 0) return -1;
     return ioctl(fd, op, std::forward<Args>(args)...);
 }
 
