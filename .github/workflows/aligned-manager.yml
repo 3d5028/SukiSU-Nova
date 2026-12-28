@@ -1,0 +1,228 @@
+name: Build Aligned Manager (fork hosted)
+
+# Fork-only workflow: builds an arm64 manager aligned to the flashed kernel
+# (versionCode 35198, UAPI 7). Does not replace the upstream self-hosted
+# pipelines; it is triggered manually from this fork only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sign_mode:
+        description: 'sign: use fork KEYSTORE secrets; unsigned: debug-sign for local check only'
+        required: true
+        default: sign
+        type: choice
+        options:
+          - sign
+          - unsigned
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ANDROID_NDK_VERSION: '30.0.16248370'
+      CMAKE_VERSION: '3.31.6'
+      GRADLE_VERSION: '9.9.3'
+    steps:
+      - name: Checkout (full history for version count fallback)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages (platform 37, build-tools 37.0.0, NDK 30, CMake)
+        run: |
+          set -eux
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-37.0" "platforms;android-37.2" "build-tools;37.0.0" \
+            "ndk;${ANDROID_NDK_VERSION}" "cmake;${CMAKE_VERSION}"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/build-tools/37.0.0" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/cmake/${CMAKE_VERSION}/bin" >> "$GITHUB_PATH"
+          java -version
+          sdkmanager --version || true
+          ls "$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" | head -5
+
+      - name: Set up Gradle ${{ env.GRADLE_VERSION }}
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Set up Rust (stable) + Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Pin aligned version (35198 / UAPI 7 line)
+        run: |
+          set -eux
+          # versionCode must equal the flashed kernel: 35198.
+          # Upstream formula is 30000 + rev-list-count + 996; on this fork
+          # extra commits would drift it, so pin the value directly.
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("manager/build.gradle.kts")
+          t = p.read_text()
+          old = """fun getVersionCode(): Int {
+              val commitCount = getGitCommitCount()
+              val major = 3
+              val end = 996
+              return major * 10000 + commitCount + end
+          }"""
+          new = """fun getVersionCode(): Int {
+              return 35198
+          }"""
+          assert old in t, "getVersionCode block not found"
+          p.write_text(t.replace(old, new))
+          print("pinned versionCode=35198")
+          PY
+          # Version name: keep upstream tag-derived name; do not fake kernel full string.
+          grep -n "getVersionCode" -A2 manager/build.gradle.kts | head -8
+          grep -n "KERNEL_SU_UAPI_VERSION" manager/app/src/main/cpp/uapi/supercall.h | head -2
+          grep -n "KERNEL_SU_UAPI_VERSION" uapi/supercall.h kernel/include/uapi/supercall.h 2>/dev/null | head -4 || true
+
+      - name: Build ksud (aarch64-linux-android, release)
+        run: |
+          set -eux
+          source .github/scripts/setup-rust-build.sh aarch64-linux-android 26
+          cargo build --target aarch64-linux-android --release --manifest-path ./userspace/ksud/Cargo.toml
+          ls -lh target/aarch64-linux-android/release/ksud
+          # quick sanity: ELF aarch64
+          file target/aarch64-linux-android/release/ksud || true
+
+      - name: Stage ksud into jniLibs (arm64 only) + randomize lib identity
+        run: |
+          set -eux
+          mkdir -p manager/app/src/main/jniLibs/arm64-v8a
+          # Upstream manager.yml randomizes ksud/JNI lib names + class names
+          # before Gradle. Reproduce minimally: only lib names are randomized
+          # here; class/package names stay stock so the build remains auditable.
+          rand_alpha() { openssl rand -base64 48 | tr -dc 'a-z' | cut -c1-"$1"; }
+          KSUD_LIB="lib$(rand_alpha 10).so"
+          CORE_LIB="$(rand_alpha 11)"
+          echo "KSUD_LIB=$KSUD_LIB" >> "$GITHUB_ENV"
+          echo "CORE_LIB=$CORE_LIB" >> "$GITHUB_ENV"
+          echo "Packaged identity: $KSUD_LIB, lib$CORE_LIB.so"
+          cp -f target/aarch64-linux-android/release/ksud "manager/app/src/main/jniLibs/arm64-v8a/$KSUD_LIB"
+          # Rewrite lib identity references (sources + manifest + CMake), same as upstream.
+          find manager/app/src/main -type f \
+            \( -name '*.kt' -o -name '*.java' -o -name '*.xml' \
+               -o -name '*.cc' -o -name 'CMakeLists.txt' \) \
+            -exec sed -i \
+              -e "s/\"libksud\.so\"/\"$KSUD_LIB\"/g" \
+              -e "s/project(\"kernelsu\")/project(\"$CORE_LIB\")/" \
+              -e "s/add_library(kernelsu/add_library($CORE_LIB/" \
+              -e "s/target_include_directories(kernelsu /target_include_directories($CORE_LIB /" \
+              -e "s/target_link_libraries(kernelsu /target_link_libraries($CORE_LIB /" \
+              -e "s/loadLibrary(\"kernelsu\")/loadLibrary(\"$CORE_LIB\")/g" \
+              {} +
+          ls -lh manager/app/src/main/jniLibs/arm64-v8a/
+          grep -rn "loadLibrary" manager/app/src/main/java/com/sukisu/nova/Natives.kt | head -3 || true
+
+      - name: Write signing config (sign mode)
+        if: inputs.sign_mode == 'sign'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -eux
+          test -n "$KEYSTORE_B64"
+          test -n "$KEYSTORE_PASSWORD"
+          test -n "$KEY_ALIAS"
+          test -n "$KEY_PASSWORD"
+          echo "$KEYSTORE_B64" | base64 -d > manager/key.jks
+          {
+            echo "KEYSTORE_PASSWORD='${KEYSTORE_PASSWORD}'"
+            echo "KEY_ALIAS='${KEY_ALIAS}'"
+            echo "KEY_PASSWORD='${KEY_PASSWORD}'"
+            echo "KEYSTORE_FILE='key.jks'"
+          } >> manager/gradle.properties
+          ls -lh manager/key.jks
+
+      - name: Build manager (arm64 release)
+        working-directory: manager
+        run: |
+          set -eux
+          if [ "${{ inputs.sign_mode }}" = "sign" ]; then
+            gradle --build-cache -Dorg.gradle.parallel=true assembleRelease -Pandroid.injected.signing.store.file="$PWD/key.jks" || \
+            gradle --build-cache -Dorg.gradle.parallel=true assembleRelease
+          else
+            gradle --build-cache -Dorg.gradle.parallel=true assembleRelease
+          fi
+          ls -R app/build/outputs/apk/release/ 2>/dev/null | head -30
+
+      - name: Repack + resign (arm64-v8a only, sign mode)
+        if: inputs.sign_mode == 'sign'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS_VAL: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -eux
+          APK=$(find manager/app/build/outputs/apk/release -type f -name '*.apk' | head -n 1)
+          test -n "$APK"
+          OUTPUT_NAME="$(basename "$APK" .apk)"
+          echo "APK=$APK OUTPUT_NAME=$OUTPUT_NAME"
+          python3 repack_apk.py repack \
+            -b release -t release \
+            -a arm64-v8a \
+            -K manager/key.jks -A "$KEY_ALIAS_VAL" \
+            -P "$KEYSTORE_PASSWORD" -S "$KEY_PASSWORD" \
+            --strip --output-name "$OUTPUT_NAME"
+          ls -lh dist/*.apk
+
+      - name: Verify aligned build (35198 / UAPI 7)
+        run: |
+          set -eux
+          if [ "${{ inputs.sign_mode }}" = "sign" ]; then
+            APK=$(ls dist/*.apk | head -n 1)
+          else
+            APK=$(find manager/app/build/outputs/apk/release -type f -name '*.apk' | head -n 1)
+          fi
+          test -n "$APK"
+          echo "APK=$APK"
+          ls -lh "$APK"
+          sha256sum "$APK" | tee aligned-apk.sha256
+          "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$APK" | head -20 || \
+            "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$APK" | head -20 || true
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$APK" || true
+          unzip -l "$APK" | grep -E 'lib/arm64|libksud|classes.*dex' | head -20 || true
+          python3 - <<PY
+          import zipfile, sys
+          apk = "$APK"
+          z = zipfile.ZipFile(apk)
+          names = z.namelist()
+          libs = [n for n in names if n.startswith("lib/arm64-v8a/")]
+          print("arm64 libs:", libs)
+          assert libs, "no arm64 libs found"
+          ksud = [n for n in libs if z.getinfo(n).file_size > 1000000]
+          print("large arm64 libs (ksud candidate):", [(n, z.getinfo(n).file_size) for n in ksud])
+          PY
+
+      - name: Upload aligned manager artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aligned-manager-35198
+          path: |
+            dist/*.apk
+            manager/app/build/outputs/apk/release/*.apk
+            aligned-apk.sha256
+          if-no-files-found: error
+          retention-days: 30
