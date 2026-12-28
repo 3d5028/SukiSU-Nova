@@ -101,8 +101,8 @@ jobs:
           import pathlib
           p2 = pathlib.Path("manager/build.gradle.kts")
           t2 = p2.read_text()
-          o2 = 'fun getVersionName(): String {\n            return getGitDescribe()\n        }'
-          n2 = 'fun getVersionName(): String {\n            return "v3.0.1"\n        }'
+          o2 = 'fun getVersionName(): String {\n    return getGitDescribe()\n}'
+          n2 = 'fun getVersionName(): String {\n    return "v3.0.1"\n}'
           assert o2 in t2, "getVersionName block not found"
           p2.write_text(t2.replace(o2, n2))
           p3 = pathlib.Path("manager/app/build.gradle.kts")
