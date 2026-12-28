@@ -39,14 +39,18 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install SDK packages (platform 37, build-tools 37.0.0, NDK 30, CMake)
+        # NOTE: do NOT use android-actions/setup-android@v3: it defaults to
+        # installing the removed 'tools' package and fails on current sdkmanager.
+        # The hosted runner ships cmdline-tools; drive sdkmanager directly.
         run: |
           set -eux
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-37.0" "platforms;android-37.2" "build-tools;37.0.0" \
+          SDKM=$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" || echo "/usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager")
+          echo "using sdkmanager: $SDKM"
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          # replace bare sdkmanager calls below with the resolved binary
+          SDKM_EXPORT="$SDKM"
+          "$SDKM" "platform-tools" "platforms;android-37.0" "platforms;android-37.2" "build-tools;37.0.0" \
             "ndk;${ANDROID_NDK_VERSION}" "cmake;${CMAKE_VERSION}"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
@@ -55,7 +59,7 @@ jobs:
           echo "$ANDROID_HOME/build-tools/37.0.0" >> "$GITHUB_PATH"
           echo "$ANDROID_HOME/cmake/${CMAKE_VERSION}/bin" >> "$GITHUB_PATH"
           java -version
-          sdkmanager --version || true
+          "$SDKM" --version || true
           ls "$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" | head -5
 
       - name: Set up Gradle ${{ env.GRADLE_VERSION }}
